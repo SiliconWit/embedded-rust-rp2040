@@ -1051,7 +1051,7 @@ let spi_device = ExclusiveDevice::new(spi, cs, Delay).unwrap();
 ```
 
 :::tip[Instrument it]
-The sensors of a monitoring device are read through these traits: a pressure or temperature sensor on I2C, an accelerometer or an ADC on SPI. A device that watches a machine must run for months with nobody near it, and a driver that cannot write outside its buffer helps with that. Connect the sensor and read it through the trait. With a radio added, the same code [sends its readings](/education/iot-systems/) to [siliconwit.io](https://siliconwit.io).
+The sensors of a monitoring device are read through these traits: a pressure or temperature sensor on I2C, an accelerometer or an ADC on SPI. A device that watches a machine must run for months with nobody near it, and a driver that cannot write outside its buffer helps with that. Connect the sensor and read it through the trait. With a radio added, the same code [sends its readings](/education/iot-systems/) to [a broker you run](/education/iot-systems/mqtt-broker-setup-secure-connection/).
 :::
 
 ## Production Notes
