@@ -787,6 +787,232 @@ Applied to peripherals, these rules remove:
 **RefCell panics:** If you borrow mutably from a `RefCell` while another borrow is still active, the program panics. `panic-probe` shows the place over defmt.
 </Card>
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's `Debouncer` (a change counts once the pin has kept its new level for `debounce_us`), the rule of many readers or one writer, the typestate pattern, and `Mutex<RefCell<T>>` with `critical_section::with()`. The system clock is 125 MHz.
+
+### Exercise 1: A conveyor start button that bounces
+
+A conveyor is started from a push button on a panel. A scope on the button pin shows the contacts bounce for 11 ms on each press. If the firmware counts one press as two, the start command toggles twice and the belt does not start, or starts and stops at once. The lesson's `Debouncer` is used with different settings.
+
+```text title="Exercise 1: the button pin"
+ high ─┐  ┌──┐       ┌─────┐
+       │  │  │       │     │
+ low   └──┘  └───────┘     └──────
+       0 1.5 3.2    6.8   11.0  ms
+```
+
+**Given:**
+- Edges at 0 (falls), 1.5 (rises), 3.2 (falls), 6.8 (rises), 11.0 ms (falls and stays low)
+- The main loop reads the pin far faster than once a millisecond
+- Debounce settings to compare: 2 ms and the lesson's 50 ms
+
+**Find:** the number of presses counted with a 2 ms debounce, the time the 50 ms debouncer reports the press, and the gap the debounce time must be longer than.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Runs of one level.** Low 1.5 ms, high 1.7 ms, low 3.6 ms, high 4.2 ms, then low for good. The debouncer accepts a level only after it has lasted `debounce_us`. ✅
+
+2. **With 2 ms.** The 3.6 ms low run is long enough: a press at $3.2 + 2 = 5.2$ ms. The 4.2 ms high run is also long enough: a release at $6.8 + 2 = 8.8$ ms. The final low gives a second press at $11.0 + 2 = 13.0$ ms. Two presses: the belt starts and stops. ✅
+
+3. **With 50 ms.** No run before 11.0 ms lasts 50 ms, so nothing changes until 50 ms after the last edge: the press is reported at $11.0 + 50 = 61.0$ ms. ✅
+
+4. **The limit.** The longest run inside the bounce is the 4.2 ms high. Any debounce time longer than 4.2 ms counts this press once. The 50 ms setting leaves a large margin for older, worse contacts, and a delay of 61 ms is nothing for a start button. ✅
+
+5. **Answer and check.** <span data-check="2" data-tol="0" data-label="Presses counted with 2 ms" /> <span data-check="61.0" data-unit="ms" data-tol="0.1" data-label="Time the 50 ms debouncer reports the press" /> <span data-check="4.2" data-unit="ms" data-tol="0.05" data-label="Gap the debounce time must exceed" /> Check: with 50 ms the shortest press that counts is a 50 ms press, far shorter than a person holds a button. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A peak value that belongs to the wrong capture
+
+A test bench records the pressure in a hydraulic line: `capture()` fills a buffer of 64 readings, and the code logs the peak of each capture. A colleague writes the version below, and the compiler stops at the second `capture()` with error E0502.
+
+```rust
+let mut log = SampleLog::new();       // owns [u16; 64]
+log.capture(&mut sensor);             // 1: fill the buffer
+let peak = log.samples().iter().max(); // 2: Option<&u16>
+log.capture(&mut sensor);             // 3: error E0502
+defmt::info!("peak of capture 1: {}", peak); // 4
+```
+
+```text title="Exercise 2: the borrows of log"
+ line   1    2    3    4
+ log    ████████████████
+ &      .    ███████████  peak
+ &mut   ███  .    ███     capture
+```
+
+**Given:**
+- `fn capture(&mut self, sensor: &mut Sensor)` writes all 64 readings
+- `fn samples(&self) -> &[u16]` lends the buffer for reading
+- `iter().max()` gives `Option<&u16>`: a reference into the buffer, not a number
+
+**Find:** why line 3 does not compile, what a C version of the same code would log, and a version that compiles and logs the right peak.
+
+<details>
+<summary>**Answer**</summary>
+
+<Steps>
+
+1. **The reader.** `peak` holds a reference into `log`'s buffer. A reference is valid until its last use, and its last use is line 4. So `log` is lent for reading from line 2 to line 4. ✅
+
+2. **The writer.** Line 3 needs `&mut log`, a writer, while the reader from line 2 is still alive. One writer or many readers, never both: E0502, "cannot borrow `log` as mutable because it is also borrowed as immutable". ✅
+
+3. **What C would do.** In C, `peak` would be a `uint16_t *` into the buffer. Line 3 refills the buffer, and line 4 prints the value now at that place: a reading from capture 2, logged as the peak of capture 1. The record is wrong and nothing warns you. ✅
+
+4. **The fix.** Take a copy of the number, so the borrow ends on line 2:
+
+   ```rust
+   log.capture(&mut sensor);
+   let peak: Option<u16> = log.samples().iter().copied().max(); // a copy
+   log.capture(&mut sensor);                                    // now allowed
+   defmt::info!("peak of capture 1: {}", peak);
+   ```
+
+   A `u16` is two bytes, so the copy costs nothing worth counting. ✅
+
+5. **Answer and check.** The compiler stops a stale pointer from being logged as a fact. When a value must outlive the next change of its source, copy it out; when it must not, use it before the change. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A curing oven that cannot heat with the lid open
+
+A small oven cures resin parts. Its heater is switched by a relay on GP20, and a lid switch on GP21 reads high when the lid is closed. The heater must never switch on with the lid open. In C this is a rule in a comment and an `if` that a later change can skip. Here the rule should be in the types, so code that skips the check does not compile.
+
+```text title="Exercise 3: heater states"
+ ┌─────┐ arm() ┌───────┐ switch_on() ┌────┐
+ │ Off ├──────►│ Armed ├────────────►│ On │
+ └──▲──┘ lid   └───────┘             └─┬──┘
+    └──────────── switch_off() ────────┘
+```
+
+**Given:**
+- Three states: `Off`, `Armed` (lid checked), `On`
+- `arm()` reads the lid switch and fails when the lid is open
+- The heater pin is any `OutputPin`, the lid switch any `InputPin` (embedded-hal 1.0)
+
+**Find:** a `Heater` type whose state is a type parameter, so that `switch_on()` exists only on `Heater<_, Armed>`, and the number of bytes the state adds to the heater at run time.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **States as types.** Each state is an empty struct. `PhantomData<S>` lets `Heater` carry the state in its type without storing anything. ✅
+
+2. **Transitions take `self`.** Each function consumes the old heater and returns a new one, as `into_push_pull_output()` does with a pin. `arm()` returns a `Result`; on failure it gives the heater back, still `Off`, so the caller keeps it:
+
+   ```rust
+   use core::marker::PhantomData;
+   use embedded_hal::digital::{InputPin, OutputPin};
+
+   pub struct Off;
+   pub struct Armed;
+   pub struct On;
+   pub struct LidOpen;
+
+   pub struct Heater<P, S> {
+       pin: P,
+       _state: PhantomData<S>,
+   }
+
+   impl<P: OutputPin> Heater<P, Off> {
+       pub fn new(mut pin: P) -> Self {
+           pin.set_low().ok();
+           Heater { pin, _state: PhantomData }
+       }
+
+       pub fn arm<L: InputPin>(self, lid: &mut L) -> Result<Heater<P, Armed>, (Self, LidOpen)> {
+           if lid.is_high().unwrap_or(false) {
+               Ok(Heater { pin: self.pin, _state: PhantomData })
+           } else {
+               Err((self, LidOpen))
+           }
+       }
+   }
+
+   impl<P: OutputPin> Heater<P, Armed> {
+       pub fn switch_on(mut self) -> Heater<P, On> {
+           self.pin.set_high().ok();
+           Heater { pin: self.pin, _state: PhantomData }
+       }
+   }
+
+   impl<P: OutputPin> Heater<P, On> {
+       pub fn switch_off(mut self) -> Heater<P, Off> {
+           self.pin.set_low().ok();
+           Heater { pin: self.pin, _state: PhantomData }
+       }
+   }
+   ```
+   ✅
+
+3. **What no longer compiles.** `Heater::new(relay).switch_on()` stops with E0599: no function `switch_on` for `Heater<_, Off>`. A heater can reach `On` only through `arm()`, and `arm()` cannot succeed with the lid open. ✅
+
+4. **Cost at run time.** `PhantomData` and the state structs take 0 bytes. The rp2040-hal pin `Pin<Gpio20, FunctionSioOutput, PullDown>` is also 0 bytes, because its pin number and mode live in its type. So `size_of::<Heater<_, On>>()` is 0: the whole check happens in the compiler, and the program does the same register writes as the C version. ✅
+
+5. **Answer and check.** <span data-check="0" data-unit="bytes" data-tol="0.5" data-label="Bytes the state adds at run time" /> The lid is checked once, at `arm()`. A lid that opens while the heater is on still needs a check in the control loop, and a hardware interlock in series with the relay: the types protect the program, not the wiring. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A belt encoder shared with an interrupt
+
+An encoder on a conveyor gives 600 pulses per turn of a pulley with a 300 mm circumference, and the belt position is counted in an interrupt handler. The pulley turns at up to 2,000 RPM. The main loop logs the count ten times a second. The first version holds the critical section while it formats and sends the log line, which takes 120 µs.
+
+```text title="Exercise 4: pulses and interrupts off"
+ pulses  │    │    │    │    │
+ irq off      ├────────────┤ 120 µs
+ handled │    x    x    ▲    │
+         0   50  100  150  200 µs
+```
+
+**Given:**
+- 600 pulses a turn, 2,000 RPM, 300 mm a turn
+- The handler takes 2 µs; the interrupt controller remembers one waiting interrupt, not more
+- `COUNT: Mutex<RefCell<u32>>`, read with `critical_section::with()`
+
+**Find:** the time between pulses, the longest critical section that loses no pulse (in µs and in clock cycles), and the pulses lost in each 120 µs critical section.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Pulse rate.** $600 \times 2{,}000 / 60 = 20{,}000$ pulses a second, one every 50 µs. Each pulse is $300 / 600 = 0.5$ mm of belt. ✅
+
+2. **The budget.** A pulse that arrives while interrupts are off waits, and is handled when they come on again. The handler must finish before the next pulse: $50 - 2 = 48$ µs of interrupts off at most, which is $48 \times 125 = 6{,}000$ clock cycles. ✅
+
+3. **The 120 µs version.** Up to $\lceil 120 / 50 \rceil = 3$ pulses arrive while interrupts are off. The controller keeps one waiting; the other 2 are lost. Ten logs a second lose up to 20 pulses, 10 mm of belt every second, and the position drifts. ✅
+
+4. **The fix.** Copy the number out inside the critical section and do the slow work outside it:
+
+   ```rust
+   // a few cycles with interrupts off
+   let count = critical_section::with(|cs| *COUNT.borrow_ref(cs));
+   // the slow part, with interrupts on
+   defmt::info!("belt: {} pulses", count);
+   ```
+
+   The `Mutex` makes sure no code reads `COUNT` without the token `cs`, but it cannot see how long you keep the token. The length of a critical section is your part of the work. ✅
+
+5. **Answer and check.** <span data-check="50" data-unit="µs" data-tol="0.5" data-label="Time between pulses" /> <span data-check="6000" data-unit="cycles" data-tol="0.5" data-label="Longest critical section" /> <span data-check="2" data-tol="0" data-label="Pulses lost per 120 µs section" /> Check: copying one `u32` takes a few cycles, far below 6,000. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
