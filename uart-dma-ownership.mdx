@@ -1441,6 +1441,205 @@ The NEO-6M draws about 45 mA while it searches for satellites and 35 mA while it
    - Baud rate (9600 is the NEO-6M default)
 </Steps>
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's facts: one UART byte is 10 bits on the wire (start, 8 data, stop); an NMEA checksum is the XOR of every character between `$` and `*`, written as two hexadecimal digits; latitude is DDMM.MMMM and longitude DDDMM.MMMM; a DMA transfer owns its buffer until `wait()` gives it back. Hexadecimal answers can be typed in hex or in decimal.
+
+### Exercise 1: Check a sentence before you trust it
+
+A tracker on a delivery truck logs its position from a GPS module. A loose connector damages a byte now and then, and a position with one wrong digit can put the truck 100 km away. The tracker must reject any sentence whose checksum does not match.
+
+**Given:**
+- The sentence, without its checksum: `$GPGGA,092750.000,0117.1834,S,03649.0334,E,1,8,1.03,1661.2,M,-12.4,M,,*`
+- The checksum is the XOR of the characters between `$` and `*`
+
+**Find:** the checksum the module should send, and a function that checks a received line.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **The XOR.** XOR every character from `G` up to the last comma (Python: `functools.reduce(operator.xor, map(ord, s))`). The result is `0x5F`, so the module sends `*5F`. ✅
+
+2. **What it catches.** One damaged bit changes one bit of the XOR, so every single-bit error is caught. Two errors in the same bit position of two characters cancel; the checksum is a guard against noise, not a proof. ✅
+
+3. **The function.** No index can run past the end of the line: `get()` returns `None` when the two digits are missing, and `from_str_radix` returns `Err` for a character that is not hexadecimal:
+
+   ```rust
+   /// line: from '$' to the end, for example b"$GPGGA,...*5F"
+   fn nmea_ok(line: &[u8]) -> bool {
+       let Some(star) = line.iter().position(|&b| b == b'*') else { return false };
+       let sum = line[1..star].iter().fold(0u8, |acc, &b| acc ^ b);
+       let given = core::str::from_utf8(line.get(star + 1..star + 3).unwrap_or(&[]))
+           .ok()
+           .and_then(|h| u8::from_str_radix(h, 16).ok());
+       given == Some(sum)
+   }
+   ```
+
+   A cut line (`...*5` with one digit) is rejected, not read past its end. ✅
+
+4. **Answer and check.** <span data-check="95" data-tol="0.5" data-label="Checksum (hex is fine)" /> Check the function on the lesson's GPRMC example: it computes `0x6A`, the value printed after its `*`. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: From fields to a position
+
+The same sentence gives the truck's position in the fields `0117.1834,S` and `03649.0334,E`. The tracker stores the position as two `f32` values in degrees. An older C version used `atof()` on each field, and when the module had no fix and sent empty fields, it logged the truck at 0 degrees, 0 degrees, in the sea off West Africa.
+
+**Given:**
+- Latitude `0117.1834`, `S`; longitude `03649.0334`, `E`
+- An `f32` near 36.8 can only change in steps of $2^{-18}$ degrees
+- One degree of longitude is 111,320 m at the equator (this point is at 1.3 degrees south)
+
+**Find:** the latitude and longitude in decimal degrees, the size of one `f32` step of longitude in metres here, and a parse function that cannot turn an empty field into 0.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Latitude.** $1 + 17.1834 / 60 = 1.286390$ degrees, south, so $-1.286390$. ✅
+
+2. **Longitude.** $36 + 49.0334 / 60 = 36.817223$ degrees, east, so $+36.817223$. ✅
+
+3. **Step of an `f32`.** $2^{-18} = 3.81 \times 10^{-6}$ degrees, and $3.81 \times 10^{-6} \times 111{,}320 \times \cos 1.29° = 0.42$ m. The module itself is good to a few metres, so `f32` is fine here; for survey work store whole micro-degrees in an `i32`. ✅
+
+4. **The parse function.** `parse()` returns a `Result`, and `?` on the `Option` makes an empty or damaged field give `None`, not 0:
+
+   ```rust
+   fn to_degrees(field: &[u8], hemi: &[u8], deg_digits: usize) -> Option<f32> {
+       let s = core::str::from_utf8(field).ok()?;
+       if s.len() < deg_digits + 2 {
+           return None; // empty field: no fix
+       }
+       let deg: f32 = s[..deg_digits].parse().ok()?;
+       let min: f32 = s[deg_digits..].parse().ok()?;
+       let v = deg + min / 60.0;
+       match hemi {
+           b"N" | b"E" => Some(v),
+           b"S" | b"W" => Some(-v),
+           _ => None,
+       }
+   }
+   ```
+
+   Call it with `deg_digits` 2 for latitude and 3 for longitude. ✅
+
+5. **Answer and check.** <span data-check="-1.28639" data-tol="0.00001" data-label="Latitude, degrees" /> <span data-check="36.81722" data-tol="0.00001" data-label="Longitude, degrees" /> <span data-check="0.42" data-unit="m" data-tol="0.01" data-label="One f32 step of longitude" /> Check: the lesson's test output shows -1.286389 and 36.817223, the same point to within one millionth of a degree (0.1 m). ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A ring buffer for a faster tracker
+
+A tracker for farm machines needs 5 positions a second, so the module is set to 5 Hz. Each position is about 520 bytes of NMEA text. The receive task writes to an SD card once a second, and a write can hold the task for 250 ms, during which only the ring buffer of `BufferedUartRx` takes the bytes.
+
+```text title="Exercise 3: ring fill during a stall"
+ bytes │      /│
+       │     / │
+       │    /  │\
+       │___/   │ \___
+       └──────────────── t
+         stall 250 ms
+```
+
+**Given:**
+- 5 positions a second, about 520 bytes each
+- 9,600 baud or 115,200 baud (the lesson's UBX command); 10 bits a byte
+- Stall: 250 ms; plan the ring for bytes arriving at the full line rate the whole time
+
+**Find:** the bytes per second the module must send, the bytes that arrive in one stall at 115,200 baud, and the ring size (a power of two).
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Data rate.** $5 \times 520 = 2{,}600$ bytes a second. At 9,600 baud the line carries only $9{,}600 / 10 = 960$ bytes a second, so the module could never send it all: raise the rate to 115,200 baud, which carries 11,520. ✅
+
+2. **Bytes in one stall.** At the full line rate, $11{,}520 \times 0.250 = 2{,}880$ bytes. ✅
+
+3. **Ring size.** The next power of two above 2,880 is 4,096 bytes:
+
+   ```rust
+   static RX_BUF: StaticCell<[u8; 4096]> = StaticCell::new();
+   ```
+
+   The real average, 2,600 bytes a second, fills only 650 bytes in 250 ms; the larger size covers a module that sends more sentences than you planned. ✅
+
+4. **What happens if it is too small.** When the ring is full, the driver stops taking bytes, the 32-byte FIFO fills, and `read` returns an overrun error. The program learns that data was lost; it does not read a mix of old and new bytes. ✅
+
+5. **Answer and check.** <span data-check="2600" data-unit="bytes/s" data-tol="0.5" data-label="Bytes per second from the module" /> <span data-check="2880" data-unit="bytes" data-tol="0.5" data-label="Bytes in one stall" /> <span data-check="4096" data-unit="bytes" data-tol="0" data-label="Ring size" /> Check: 4 KB is 1.6 percent of the RP2040's 256 KB, a small price for a stall of 250 ms. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Two buffers for a vibration stream
+
+A vibration sensor module on a pump sends samples over a UART at 230,400 baud without a pause. The firmware uses the `rp2040-hal` DMA functions with two buffers of 512 bytes: the DMA fills one while the program analyses the other. In C, the program could read a buffer the DMA is still writing; here each buffer has one owner at a time.
+
+```text title="Exercise 4: ping-pong buffers"
+ DMA   │ fill A │ fill B │ fill A │
+ CPU   │        │ use A  │ use B  │
+       0       22       44     ms
+```
+
+**Given:**
+- 230,400 baud, 10 bits a byte, no pause between bytes
+- Buffers of 512 bytes; system clock 125 MHz; UART receive FIFO 32 bytes
+- `single_buffer::Config::new(ch, from, to).start()` returns a transfer; `transfer.wait()` returns `(ch, from, to)`
+
+**Find:** the time to fill one buffer, the clock cycles the program has for each byte, the time the FIFO covers while the next transfer starts, and the loop that swaps the buffers.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Byte rate.** $230{,}400 / 10 = 23{,}040$ bytes a second. ✅
+
+2. **Fill time.** $512 / 23{,}040$ s = 22.2 ms. The analysis of one buffer must finish in that time, or the next swap waits and bytes pile up in the FIFO. ✅
+
+3. **Budget per byte.** $125{,}000{,}000 / 23{,}040 = 5{,}425$ clock cycles per byte. ✅
+
+4. **The gap.** Between `wait()` and the next `start()` no DMA runs; the 32-byte FIFO holds $32 / 23{,}040$ s = 1.39 ms of bytes, and the restart takes a few microseconds. ✅
+
+5. **The loop.** Each buffer is a `&'static mut [u8; 512]`, and it moves into the transfer and comes back from `wait()`:
+
+   ```rust
+   use cortex_m::singleton;
+   use hal::dma::single_buffer;
+
+   let buf_a = singleton!(: [u8; 512] = [0; 512]).unwrap();
+   let buf_b = singleton!(: [u8; 512] = [0; 512]).unwrap();
+
+   let mut spare = buf_b;
+   let mut transfer = single_buffer::Config::new(dma.ch0, uart_rx, buf_a).start();
+   loop {
+       let (ch, rx, full) = transfer.wait();                         // A is ours again
+       transfer = single_buffer::Config::new(ch, rx, spare).start(); // DMA fills B
+       process(&full[..]);                                           // 22 ms budget
+       spare = full;                                                 // A waits its turn
+   }
+   ```
+
+   Touching `spare` after it moved into `start()` is error E0382; reading `full` is allowed because the DMA no longer has it. `rp2040_hal::dma::double_buffer` chains the two transfers in hardware and removes even the short gap. ✅
+
+6. **Answer and check.** <span data-check="22.2" data-unit="ms" data-label="Time to fill one buffer" /> <span data-check="5425" data-unit="cycles" data-tol="1" data-label="Cycles per byte" /> <span data-check="1.39" data-unit="ms" data-label="Time the FIFO covers" /> Check: $2 \times 512 = 1{,}024$ bytes of RAM for both buffers, and no byte is lost as long as the analysis stays under 22.2 ms. ✅
+
+</Steps>
+
+</details>
+
 ## Summary
 
 <InArticleAd />
