@@ -1561,7 +1561,7 @@ The Rust version uses less RAM and has no lock to forget or to take in the wrong
 | System panic on boot | Stack overflow | Increase RAM allocation or reduce buffer sizes |
 
 :::tip[Instrument it]
-A machine monitor has the same shape as this hub: temperature, vibration, current and position are [read side by side](/education/sensor-actuator-interfacing-stm32/), each in its own async task, so a slow sensor never delays a fast one. Signals read together allow a diagnosis: a temperature rise with a current rise and new vibration points to a failing bearing. Any limit that must stop the machine stays in this firmware, where it works without a network. For oversight, alerts and records of a machine that nobody stands beside, send the readings over MQTT to a broker you run, or to [siliconwit.io](https://siliconwit.io), our monitoring service; it works with any MQTT client.
+A machine monitor has the same shape as this hub: temperature, vibration, current and position are read side by side, each in its own async task, so a slow sensor never delays a fast one. Read together, the signals allow a diagnosis: a DS18B20 on the bearing cap warming, an ACS712 showing more current and an ADXL345 on the housing showing new vibration point to a failing bearing. Any limit that must stop the machine stays in this firmware, where it works without a network. For a machine nobody stands beside, send the readings to a broker you run, or to [siliconwit.io](https://siliconwit.io), our monitoring service, which keeps the record and alerts.
 :::
 
 ## Production Notes

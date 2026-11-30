@@ -768,7 +768,7 @@ let hp = BUZZER_HALF_PERIOD_ATOMIC.load(Ordering::Relaxed);
 This costs less, but it works only for one value. For several values that must agree (a frequency and a duration), use the Mutex pattern.
 
 :::tip[Instrument it]
-The same timer measures signals. The time between two pulses of a Hall sensor gives the speed of a shaft in RPM. An ADC reading started by a timer samples a sensor at an exact rate, which vibration and current measurements need. With the timing done in hardware, a Pico can [report true rates and waveforms](/education/iot-systems/) to a broker you run.
+The same timer measures signals. The time between two pulses of an A3144 Hall sensor facing a magnet on a shaft gives its speed in RPM, and an ADC reading started by a timer samples a sensor at an exact rate, which vibration and current measurements need. A shaft that slows at the same load, or a current waveform that changes shape, is an early sign of a slipping belt or a dragging bearing. With the timing done in hardware, a Pico can report true rates to any broker you run; [siliconwit.io](https://siliconwit.io), our monitoring service, keeps those rates as a record and alerts when they change.
 :::
 
 ## Production Notes
