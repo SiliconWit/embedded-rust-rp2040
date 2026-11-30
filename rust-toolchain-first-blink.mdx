@@ -708,6 +708,195 @@ After a build, two entries are new. `target/` holds everything the compiler prod
 **Why flip-link:** On Cortex-M the stack normally starts at the top of RAM and grows down toward the variables, and an overflow overwrites them with no report. flip-link puts the stack below the variables, so an overflow leaves RAM and the HardFault tells you what happened.
 </Card>
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's files: `memory.x` puts BOOT2 at `0x10000000`, the program in FLASH from `0x10000100` and RAM at `0x20000000` (256 KB); the flash chip erases in sectors of 4 KB; the timer counts microseconds. Hexadecimal answers can be typed in hex or in decimal.
+
+### Exercise 1: A flash area for a flow logger
+
+A water kiosk counts the litres it sells with a flow meter, and the Pico must keep the last few weeks of sales in its own flash so that a power cut loses nothing. The plan is to keep the last 256 KB of the 2 MB flash for log records. If the program could ever grow into that area, a firmware update would erase the sales record, so the linker itself must refuse a program that is too big.
+
+```text title="Exercise 1: the flash map"
+ 0x10000000 ┌──────────────┐ BOOT2 256 B
+ 0x10000100 │ FLASH        │ program
+            │              │
+       ?    ├──────────────┤
+            │ LOG 256 KB   │ sales record
+ 0x10200000 └──────────────┘
+```
+
+**Given:**
+- Flash 2 MB (2,048 KB) from `0x10000000`; BOOT2 is the first `0x100` bytes
+- Log area: the last 256 KB of flash
+- The flash erases in sectors of 4 KB
+
+**Find:** the new `LENGTH` of FLASH in `memory.x`, the start address of the log area, and the number of sectors in it.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **FLASH length.** The program region now ends where the log starts: $2{,}048 \text{ KB} - 256 \text{ KB} - 256 \text{ B} = 2{,}097{,}152 - 262{,}144 - 256 = 1{,}834{,}752$ bytes, which is `0x1BFF00`. ✅
+
+2. **Log start.** $2{,}048 - 256 = 1{,}792$ KB from the start of flash, offset `0x1C0000`, so the address is `0x101C0000`. ✅
+
+3. **Sectors.** $262{,}144 / 4{,}096 = 64$ sectors. The start is a whole number of sectors from the start of flash, so erasing a log sector never touches the program. ✅
+
+4. **The files.** Write the length as a sum, so a reader sees where it comes from:
+
+   ```ld
+   MEMORY {
+       BOOT2 : ORIGIN = 0x10000000, LENGTH = 0x100
+       FLASH : ORIGIN = 0x10000100, LENGTH = 2048K - 256K - 0x100
+       RAM   : ORIGIN = 0x20000000, LENGTH = 256K
+   }
+   ```
+
+   ```rust
+   /// Offset of the sales log from the start of flash (flash functions use offsets).
+   const LOG_OFFSET: u32 = 0x1C_0000;
+   const LOG_SIZE: u32 = 256 * 1024;
+   const SECTOR: u32 = 4096;
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="1834752" data-tol="0.5" data-label="FLASH LENGTH, bytes (hex is fine)" /> <span data-check="270270464" data-tol="0.5" data-label="Start address of the log (hex is fine)" /> <span data-check="64" data-tol="0" data-label="Sectors in the log area" /> Check: `0x10000100 + 0x1BFF00 = 0x101C0000`, so FLASH ends exactly where the log starts. If a later version of the program grows past 1,834,752 bytes, the linker stops with "section will not fit in region FLASH" and no image is built. In C with a hand-made address the same mistake builds, and the first log write erases part of the program. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Stack room with flip-link
+
+The kiosk firmware keeps a buffer of 4,096 flow samples (16 KB) and a few smaller variables in RAM. `cargo size` reports the static data, and the question is how much stack is left and what happens if a function uses too much of it. A stack overflow that silently overwrites the sample buffer would show as wrong sales figures, not as a crash.
+
+```text title="Exercise 2: RAM with flip-link"
+ 0x20000000 ┌──────────────┐
+            │ stack        │ grows down
+            │      ↓       │
+       SP → ├──────────────┤
+            │ .data .bss   │ statics
+ 0x20040000 └──────────────┘
+```
+
+**Given:**
+- RAM 256 KB from `0x20000000`
+- `.data` = 1,024 bytes, `.bss` = 23,552 bytes
+- flip-link puts the statics at the top of RAM and the stack below them
+- A filter function keeps a local array of `f32`; the rest of the call chain uses 2 KB of stack
+
+**Find:** the stack size, the initial stack pointer, and the largest number of `f32` values the local array can hold.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Statics.** $1{,}024 + 23{,}552 = 24{,}576$ bytes (24 KB). ✅
+
+2. **Stack size.** $262{,}144 - 24{,}576 = 237{,}568$ bytes, `0x3A000`. ✅
+
+3. **Initial stack pointer.** The stack starts just below the statics: `0x20000000 + 0x3A000 = 0x2003A000`, and grows down toward `0x20000000`. ✅
+
+4. **Largest local array.** $(237{,}568 - 2{,}048) / 4 = 58{,}880$ values of 4 bytes. A real design keeps a wide margin; a buffer of that size belongs in a `static`, where the linker counts it. ✅
+
+5. **What an overflow does.** With flip-link the stack runs below `0x20000000`, where there is no RAM, and the chip stops at once with a HardFault. Without flip-link the statics sit at `0x20000000` to `0x20006000` and the stack starts at `0x20040000`; an overflow walks down into `.bss` and overwrites the sample buffer with no report. ✅
+
+6. **Answer and check.** <span data-check="237568" data-unit="bytes" data-tol="0.5" data-label="Stack size" /> <span data-check="537108480" data-tol="0.5" data-label="Initial stack pointer (hex is fine)" /> <span data-check="58880" data-tol="0" data-label="Largest local f32 array" /> Check: stack plus statics, $237{,}568 + 24{,}576 = 262{,}144$ bytes, the whole of RAM. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A pump-hours counter that stops
+
+A borehole pump controller logs how long each pump run lasts. The first version reads the low 32 bits of the microsecond timer at the start and at the end of a run, and subtracts. On the bench, in a debug build, the program stops after a long test run. In the field, in a release build, a two-hour run is logged as much shorter.
+
+```rust
+let start: u32 = timer.get_counter_low();
+// ... the pump runs ...
+let now: u32 = timer.get_counter_low();
+let run_us = now - start;     // the problem line
+```
+
+**Given:**
+- The timer counts at 1 MHz; `get_counter_low()` returns its low 32 bits
+- The lesson's `[profile.dev]` has `overflow-checks = true`, `[profile.release]` has `overflow-checks = false`
+- One pump run lasts 120 minutes
+
+**Find:** the time after which the low 32 bits start again from 0, the run time the release build logs for the 120-minute run, and how long the full 64-bit counter lasts.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Wrap time of 32 bits.** $2^{32}$ µs = 4,294.97 s = 71.58 minutes. ✅
+
+2. **Debug build.** When the counter has started again from 0, `now` is smaller than `start`, and `now - start` is a subtraction below zero for an unsigned number. With `overflow-checks = true` Rust stops with the panic "attempt to subtract with overflow". The bench found the fault on the first long run. ✅
+
+3. **Release build.** Without the check the subtraction wraps, which gives the right answer for any run shorter than 71.58 minutes and loses one full wrap for a longer one: $120 - 71.58 = 48.42$ minutes. ✅
+
+4. **The 64-bit counter.** $2^{64}$ µs is about 584,542 years. The fix is to use it:
+
+   ```rust
+   let start = timer.get_counter();      // 64-bit Instant
+   // ... the pump runs ...
+   let run = timer.get_counter() - start; // a Duration, never wraps in practice
+   defmt::info!("run: {} s", run.to_secs());
+   ```
+
+   Where a 32-bit time is needed (an alarm register), write `now.wrapping_sub(start)`: the wrap is then stated in the code, and the reader knows it is meant. ✅
+
+5. **Answer and check.** <span data-check="71.58" data-unit="min" data-label="Wrap time of the low 32 bits" /> <span data-check="48.42" data-unit="min" data-label="Run time logged for 120 minutes" /> <span data-check="584542" data-unit="years" data-label="Life of the 64-bit counter" /> The debug build turned a silent wrong number into a stop at the desk. Keep overflow checks on while you test, and decide for each subtraction of times whether it may wrap. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Room for two firmware images
+
+The kiosk will get updates over the network. The new image is written into a second slot while the old one keeps running, and a small bootloader starts whichever slot holds a good image. Both slots must be the same size, a whole number of 4 KB sectors, and each image must be built for its slot so that the linker refuses an image that does not fit.
+
+```text title="Exercise 4: flash plan"
+ ┌──────┬──────────┬──────────┬──────┐
+ │ boot │  slot A  │  slot B  │ log  │
+ │ 32 KB│    ?     │    ?     │256 KB│
+ └──────┴──────────┴──────────┴──────┘
+ 0x10000000                0x10200000
+```
+
+**Given:**
+- Flash 2,048 KB; the first 32 KB hold BOOT2 and the bootloader; the last 256 KB hold the log
+- `cargo size --release` for the current firmware: `.text` 198,412 bytes, `.data` 1,024 bytes, `.bss` 23,552 bytes
+
+**Find:** the size of one slot, the start address of slot B, the bytes the current image takes in flash, and the share of a slot it uses.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Slot size.** $(2{,}048 - 32 - 256) / 2 = 880$ KB, which is 901,120 bytes or 220 sectors. ✅
+
+2. **Slot addresses.** Slot A starts at `0x10000000 + 0x8000 = 0x10008000`. Slot B starts 880 KB (`0xDC000`) later, at `0x100E4000`. ✅
+
+3. **Image in flash.** `.text` and the starting values of `.data` are stored in flash: $198{,}412 + 1{,}024 = 199{,}436$ bytes. `.bss` is only set to zero at start and takes no flash. ✅
+
+4. **Share used.** $199{,}436 / 901{,}120 = 22.1$ percent, so about 685 KB are left for later versions. ✅
+
+5. **The guard.** Each slot gets its own `memory.x` with `FLASH : ORIGIN = 0x10008000, LENGTH = 880K` (and `0x100E4000` for slot B). An image that outgrows 880 KB then fails at the link step, on the build machine, and cannot overwrite the other slot in the field. Add `cargo size` to the release checklist to see the margin shrink release by release. ✅
+
+6. **Answer and check.** <span data-check="880" data-unit="KB" data-tol="0.5" data-label="Size of one slot" /> <span data-check="269369344" data-tol="0.5" data-label="Start address of slot B (hex is fine)" /> <span data-check="199436" data-unit="bytes" data-tol="0.5" data-label="Image size in flash" /> <span data-check="22.1" data-unit="%" data-label="Share of a slot used" /> Check: $32 + 2 \times 880 + 256 = 2{,}048$ KB, the whole chip. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
