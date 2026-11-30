@@ -1044,24 +1044,193 @@ The Pico types into whichever window has the keyboard focus. Click in an empty t
 
 **Suspend and resume:** A USB device must use little power when the host suspends the bus, for example when the computer sleeps. To lower the power use of your own code, implement the `suspended()` callback of the `embassy_usb::Handler` trait and register it with `builder.handler()`.
 
-## Experiments
+## Exercises
 
 <InArticleAd />
 
 
-<CardGrid>
-<Card title="Experiment 1: USB Mouse" icon="pencil">
-Replace the keyboard HID descriptor with a mouse descriptor (Usage 0x02 under Generic Desktop). The mouse report needs X and Y relative movement (signed 8-bit) and button bits. Connect a joystick module for X/Y input and use the button for mouse clicks. The Pico becomes a USB mouse.
-</Card>
+The exercises use this lesson's device: the host asks for a keyboard report every 10 ms (`poll_ms: 10`), a report is 8 bytes (modifier byte, reserved byte, 6 key codes), Left Ctrl is bit 0 of the modifier, Left Shift bit 1, Left Alt bit 2 and Left GUI bit 3; letters start at `0x04` for `a`, digits at `0x1E` for `1`, and a CDC packet holds up to 64 bytes. Hexadecimal answers can be typed in hex or in decimal.
 
-<Card title="Experiment 2: Multi-Key Macros" icon="pencil">
-Extend the keyboard task to support multiple buttons, each mapped to a different text macro. Wire four buttons and store four strings. Add a configuration mode where connecting to the CDC serial port lets you update the stored strings at runtime, saved to flash memory.
-</Card>
+### Exercise 1: A gauge that types its reading
 
-<Card title="Experiment 3: USB Mass Storage" icon="pencil">
-Embassy-usb does not include a built-in MSC (Mass Storage Class) driver, but the USB stack supports custom class implementations. Research the USB MSC Bulk-Only Transport protocol and implement a minimal read-only flash drive that exposes a FAT12 filesystem with a single text file. This is an advanced challenge that teaches you how USB class drivers work at the protocol level.
-</Card>
-</CardGrid>
+A quality check bench measures shaft diameters with a digital gauge, and the Pico types each result into the spreadsheet on the bench computer, as a keyboard would, so no software has to be installed. A result such as `12.47` followed by Enter is 6 key presses. With the lesson's timing the operator waits after every part, and the bench owner asks for something faster.
+
+```text title="Exercise 1: polls and reports"
+ poll  ? ? ? ? ? ? ? ? ? ? ?
+ now   D U . . D U . . D U .
+ fast  D U D U D U D U D U D
+       0 10 20 30 40 50 60  ms
+```
+
+**Given:**
+- The text `12.47\n`: 6 characters
+- Lesson timing, as in its drawing: each write waits 10 ms for the host, then 10 ms after key down and 30 ms after key up, 60 ms a character
+- Faster timing: write key up as soon as key down has been taken, so each character takes two polls
+- Key codes: `1` is `0x1E`, then one more for each digit up to `9`; `.` is `0x37`; Enter is `0x28`
+
+**Find:** the time to type the result with the lesson's timing, the time with the faster timing, and the key code of `7`.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Lesson timing.** $6 \times 60 = 360$ ms, then the task waits 300 ms more before it looks at the button again. ✅
+
+2. **Faster timing.** Two reports a character, one per poll: $6 \times 2 \times 10 = 120$ ms. Each key is still released before the next is pressed, so `11` types two ones and not one. ✅
+
+3. **Key code of `7`.** `0x1E` plus 6 is `0x24`, which is 36. ✅
+
+4. **The loop.** `write()` finishes when the endpoint is free again, so the host sets the pace:
+
+   ```rust
+   for &ch in b"12.47\n" {
+       let down = KeyboardReport { modifier: 0, reserved: 0, keycodes: [ascii_to_hid(ch), 0, 0, 0, 0, 0] };
+       let _ = writer.write(down.as_bytes()).await;                     // key down
+       let _ = writer.write(KeyboardReport::empty().as_bytes()).await;  // key up, next poll
+   }
+   ```
+
+   Some programs on the host drop keys that come this fast; test with the real spreadsheet before you remove the 10 ms waits for good. ✅
+
+5. **Answer and check.** <span data-check="360" data-unit="ms" data-tol="0.5" data-label="Typing time, lesson timing" /> <span data-check="120" data-unit="ms" data-tol="0.5" data-label="Typing time, faster timing" /> <span data-check="36" data-tol="0.5" data-label="Key code of 7 (hex is fine)" /> Check: at 100 polls a second no keyboard can do better than 50 characters a second, 20 ms each. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: The bytes of a shortcut
+
+An inspection bench has a foot switch: one press must open the screen snip tool on the Windows computer, so the operator can save a picture of the measurement. The shortcut is Windows key + Shift + S. The lesson's `as_bytes()` casts the report to bytes with `unsafe`, and a reviewer asks for a version without it.
+
+**Given:**
+- Report layout: byte 0 modifiers, byte 1 reserved, bytes 2 to 7 key codes
+- The Windows key is Left GUI (bit 3); Left Shift is bit 1
+- `s` has the key code `0x04 + 18`
+
+**Find:** the modifier byte, the key code of `s`, the 8 bytes of the key-down report, and a `to_bytes()` with no `unsafe`.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Modifier byte.** Bit 3 and bit 1: $8 + 2 = 10$, `0x0A`. ✅
+
+2. **Key code.** 4 plus 18 is 22, `0x16`. ✅
+
+3. **The report.** `0A 00 16 00 00 00 00 00`, then the empty report `00 00 00 00 00 00 00 00` to release all three keys. ✅
+
+4. **Without `unsafe`.** The cast in `as_bytes()` is correct only while the struct stays `#[repr(C, packed)]` with its fields in this order; a later edit that drops `packed` or adds a field would send wrong bytes and still compile. Build the array by hand:
+
+   ```rust
+   impl KeyboardReport {
+       fn to_bytes(&self) -> [u8; 8] {
+           let k = self.keycodes;
+           [self.modifier, self.reserved, k[0], k[1], k[2], k[3], k[4], k[5]]
+       }
+   }
+
+   let snip = KeyboardReport { modifier: 0x0A, reserved: 0, keycodes: [0x16, 0, 0, 0, 0, 0] };
+   let _ = writer.write(&snip.to_bytes()).await;
+   let _ = writer.write(&KeyboardReport::empty().to_bytes()).await;
+   ```
+
+   The compiler makes the same eight byte copies, and the byte order is now written where a reviewer can see it. ✅
+
+5. **Answer and check.** <span data-check="10" data-tol="0.5" data-label="Modifier byte (hex is fine)" /> <span data-check="22" data-tol="0.5" data-label="Key code of s (hex is fine)" /> Check: Right GUI would be bit 7, `0x80`; the same shortcut works with it, because the host reads the meaning of each bit from the report descriptor. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Samples over the CDC port
+
+A machine monitor streams three-axis vibration samples to a laptop through the CDC serial port at 1,000 samples a second. Each sample is three `i16` values, sent as text, `x,y,z` and a line end. The lesson builds lines by hand with `copy_from_slice`, which panics if a line is longer than its buffer. The new code uses a `heapless::String`.
+
+**Given:**
+- `i16` from $-32{,}768$ to $32{,}767$; line `x,y,z\r\n`
+- CDC packet: at most 64 bytes; one `write_packet` per packet
+- 1,000 samples a second
+
+**Find:** the longest line, the number of whole lines that fit in one packet, the packets a second, and the code that builds a packet.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Longest line.** Three values of 6 characters (`-32768`), 2 commas and `\r\n`: $18 + 2 + 2 = 22$ bytes. ✅
+
+2. **Lines per packet.** $\lfloor 64 / 22 \rfloor = 2$ lines, 44 bytes. ✅
+
+3. **Packets a second.** $1{,}000 / 2 = 500$, against a full-speed bus that can carry 19 packets of 64 bytes every millisecond. The data rate is at most $22 \times 1{,}000 = 22{,}000$ bytes a second. ✅
+
+4. **The code.** `write!` into a `heapless::String<64>` returns `Err` when the text does not fit, and the string never grows past 64 bytes:
+
+   ```rust
+   use core::fmt::Write;
+   use heapless::String;
+
+   let mut pkt: String<64> = String::new();
+   for s in pair.iter() { // two samples
+       if write!(pkt, "{},{},{}\r\n", s.x, s.y, s.z).is_err() {
+           break; // cannot happen for two lines of 22 bytes; never overruns
+       }
+   }
+   cdc.write_packet(pkt.as_bytes()).await?;
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="22" data-unit="bytes" data-tol="0" data-label="Longest line" /> <span data-check="2" data-tol="0" data-label="Lines per packet" /> <span data-check="500" data-unit="packets/s" data-tol="0.5" data-label="Packets a second" /> Check: a third line would need 66 bytes; in C, a `sprintf` into a 64-byte array would write the last 2 bytes past its end. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A jog dial and the power declaration
+
+The bench device gets a second HID function, a jog dial that sends relative steps to the host (an IN endpoint only, through `HidWriter`), and a small display. A meter in the USB cable shows the device takes 120 mA. The configuration descriptor stores the current in units of 2 mA, and the lesson's code still declares 100 mA.
+
+**Given:**
+- The lesson's composite device: 7 endpoints, counting both control endpoints
+- The RP2040 has 16 endpoint numbers in each direction
+- Measured current 120 mA; `config.max_power` is in mA; embassy-usb accepts at most 500
+
+**Find:** the endpoints of the new device, the value of `max_power`, and the byte the descriptor carries.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Endpoints.** $7 + 1 = 8$: one more interrupt IN endpoint. The builder picks its number, and the RP2040 has 16 in each direction. ✅
+
+2. **Power.** Declare the true current: `config.max_power = 120;`. A host or hub that cannot give 120 mA can then refuse the configuration, instead of the device browning out on a weak port. ✅
+
+3. **Descriptor byte.** $120 / 2 = 60$, `0x3C`. ✅
+
+4. **The code.**
+
+   ```rust
+   config.max_power = 120; // measured, in mA
+
+   let dial_config = embassy_usb::class::hid::Config {
+       report_descriptor: DIAL_REPORT_DESC,
+       request_handler: None,
+       poll_ms: 10,
+       max_packet_size: 8,
+   };
+   let dial = HidWriter::<_, 8>::new(&mut builder, dial_state, dial_config);
+   ```
+
+   A value above 500 stops the program with an assertion in the builder at startup, on your desk, not at a customer's port. ✅
+
+5. **Answer and check.** <span data-check="8" data-tol="0" data-label="Endpoints of the new device" /> <span data-check="60" data-tol="0.5" data-label="Descriptor byte for 120 mA (hex is fine)" /> Check: $60 \times 2 = 120$ mA, the measured value. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
