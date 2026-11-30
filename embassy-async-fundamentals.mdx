@@ -69,7 +69,7 @@ Three Embassy tasks on one Pico board. Task 1 blinks an external LED in one of t
 
 Most of what a microcontroller does is waiting: for a timer, for a button, for a byte from a sensor. The question is what the processor does during a wait, and what it costs in memory to have several waits open at once.
 
-An RTOS (real-time operating system, for example FreeRTOS or Zephyr) answers with one stack per task (a stack is the memory where a function keeps its local variables). The scheduler may stop a task between any two instructions and continue another (preemption), so each task needs a private stack large enough for its worst case. That costs RAM: 512 to 2048 bytes of stack per task and a kernel heap of 4 KB or more, so three FreeRTOS tasks take 8 to 10 KB.
+An RTOS (real-time operating system, for example FreeRTOS or Zephyr) answers with one stack per task (a stack is the memory where a function keeps its local variables). The scheduler may stop a task between any two instructions and continue another (preemption), so each task needs a private stack large enough for its worst case. That costs RAM: 512 to 2048 bytes of stack per task and a kernel heap of 4 KB or more, so three FreeRTOS tasks take about 5.5 to 10 KB.
 
 Embassy answers in another way. Five words carry the whole idea, and every program from here on uses them:
 
@@ -1147,6 +1147,214 @@ If a task asks for a mutex that another task holds, `lock().await` waits, and ot
 
 8. Wait without pressing. Every 2 seconds the reporter prints a status line with the current uptime.
 </Steps>
+
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's rules: a task runs until its next `.await`, and only then can the executor run another task; `Timer::after` waits from now, a `Ticker` waits for fixed moments; a `Channel` of N places makes `send` wait when it is full, and `try_send` returns an error instead.
+
+### Exercise 1: A filter that hides a stalled motor
+
+A motor controller checks the motor current every millisecond with a `Ticker`; a stalled motor draws a high current and must be switched off within a few milliseconds. A second task filters a block of 4,096 vibration samples for a report, at 2 µs a sample, in one loop with no `.await`. In tests, a stall is sometimes caught 8 ms late.
+
+```text title="Exercise 1: the executor, 0 to 10 ms"
+ check  █ . . . . . . . . █ █ █ █ █
+ filter  ████████████████
+        0     2     4     6     8 ms
+```
+
+**Given:**
+- Current check: every 1 ms, a few microseconds of work
+- Filter: 4,096 samples at 2 µs each, no `.await` inside the loop
+- Wanted: the current check never more than 0.6 ms late
+
+**Find:** the longest delay the filter gives the current check, the largest chunk (a power of two) to filter between two `.await`s, and the number of `.await`s for one block.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **One pass.** $4{,}096 \times 2$ µs = 8.192 ms with no `.await`. The ticker fires and marks the check task ready, but the executor cannot take the processor from the filter. The check runs up to 8.2 ms late, and then several times in a row as the `Ticker` catches up. ✅
+
+2. **Chunk size.** A chunk of $n$ samples holds the processor for $2n$ µs. For 0.6 ms: $n \le 300$. The largest power of two is 256, which takes 0.512 ms. ✅
+
+3. **Number of `.await`s.** $4{,}096 / 256 = 16$ per block. Each costs a few microseconds of executor work, much less than 1 percent of the 8.2 ms. ✅
+
+4. **The code.**
+
+   ```rust
+   use embassy_futures::yield_now;
+
+   let mut acc = FilterState::new();
+   for chunk in block.chunks(256) {
+       acc.run(chunk);       // 256 x 2 us = 0.512 ms
+       yield_now().await;    // the current check can run here
+   }
+   ```
+
+   `yield_now()` marks the task ready again at once, so the filter continues as soon as every other ready task has had its turn. ✅
+
+5. **Answer and check.** <span data-check="8.19" data-unit="ms" data-label="Longest delay to the current check" /> <span data-check="256" data-tol="0" data-label="Samples per chunk" /> <span data-check="16" data-tol="0" data-label="Awaits per block" /> The compiler checks who owns the data but not how long a task keeps the processor. That one rule, never run long without an `.await`, is your part of the work. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A flow total that comes out low
+
+A water meter logger reads a flow sensor every 100 ms and adds flow times 0.1 s to a total. The first version reads, processes for 30 ms, and then waits with `Timer::after_millis(100).await`. After one hour the total is far below the meter on the pipe.
+
+```text title="Exercise 2: Timer::after against Ticker"
+ after  ███.......███.......███
+ ticker ███....███....███....███
+        0   100  200  300  400 ms
+```
+
+**Given:**
+- Work per reading: 30 ms; the code assumes one reading every 100 ms
+- Version 1: `Timer::after_millis(100)` after the work
+- Version 2: `Ticker::every(Duration::from_millis(100))`
+
+**Find:** the real period of version 1, the readings per hour of each version, and how much too low version 1's total is.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Real period of version 1.** The wait starts after the work: $30 + 100 = 130$ ms. ✅
+
+2. **Readings per hour.** Version 1: $3{,}600 / 0.130 = 27{,}692$. Version 2: the ticker fires at fixed moments 100 ms apart, and the 30 ms of work comes out of the 100 ms: $3{,}600 / 0.100 = 36{,}000$. ✅
+
+3. **Error of the total.** Each reading stands for 0.1 s but really covers 0.13 s: the total is $1 - 0.100/0.130 = 23.1$ percent low. A meter that is 23 percent low is a billing error, not a rounding error. ✅
+
+4. **The code.**
+
+   ```rust
+   let mut ticker = Ticker::every(Duration::from_millis(100));
+   loop {
+       let q = read_flow().await;        // litres per second
+       total_l += q * 0.1;               // each reading stands for 0.1 s
+       ticker.next().await;              // the next fixed moment
+   }
+   ```
+
+   A ticker also keeps the error from adding up when one pass takes longer: the next wait is shorter. ✅
+
+5. **Answer and check.** <span data-check="130" data-unit="ms" data-tol="0.5" data-label="Real period of version 1" /> <span data-check="27692" data-tol="1" data-label="Readings per hour, version 1" /> <span data-check="23.1" data-unit="%" data-label="How much the total is too low" /> Check: $27{,}692 \times 0.130$ s = 3,600 s, the whole hour. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A queue for a packing line
+
+A weighing station on a packing line sends one item record per packet that passes the scale: in a burst, one every 40 ms, 30 packets in a row. A logger task takes each record from a channel and writes it to flash, which takes 60 ms a record. No record may be lost, and the weighing task must never wait in `send`, because it would miss the next packet.
+
+```text title="Exercise 3: the record and the queue"
+ weigh ──► Channel<.., Item, N> ──► log
+ every 40 ms              60 ms each
+```
+
+**Given:**
+- Burst: 30 records, one every 40 ms, starting at 0 ms
+- The logger takes a record from the channel when it starts on it, and needs 60 ms per record
+- `struct Item { at_ms: u32, weight_g: u16, lane: u8 }`
+
+**Find:** the largest number of records waiting in the channel, so the smallest N, the RAM of the queue, and the time the logger finishes the burst.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Arrivals against service.** Records arrive at 0, 40, 80, ... 1,160 ms. The logger starts one at 0, 60, 120, ... ms. By 1,160 ms, 30 have arrived and the logger has started $\lfloor 1{,}160 / 60 \rfloor + 1 = 20$. ✅
+
+2. **Largest queue.** $30 - 20 = 10$ records wait in the channel just after the last arrival, the most at any time. So N = 10: with 9 places the weighing task would wait in `send` for the 30th record. ✅
+
+3. **RAM.** `Item` is $4 + 2 + 1 = 7$ bytes of data, padded to 8 for the 4-byte `u32`: `size_of::<Item>()` is 8. The places take $10 \times 8 = 80$ bytes, all fixed at build time. ✅
+
+4. **End of the burst.** The 30th record starts at $29 \times 60 = 1{,}740$ ms and is written by 1,800 ms, 640 ms after it arrived. ✅
+
+5. **The code.** Make a full queue visible instead of waiting:
+
+   ```rust
+   #[derive(Clone, Copy)]
+   struct Item { at_ms: u32, weight_g: u16, lane: u8 }
+
+   static ITEMS: Channel<CriticalSectionRawMutex, Item, 10> = Channel::new();
+
+   // in the weighing task:
+   if ITEMS.try_send(item).is_err() {
+       lost += 1; // a full queue is counted and reported, never hidden
+   }
+   ```
+
+   A C ring buffer that is too small usually overwrites the oldest record or writes past its end. `try_send` returns `Err(TrySendError::Full(item))` and gives the record back to you. ✅
+
+6. **Answer and check.** <span data-check="10" data-tol="0" data-label="Smallest channel size N" /> <span data-check="80" data-unit="bytes" data-tol="0.5" data-label="RAM of the places" /> <span data-check="1800" data-unit="ms" data-tol="0.5" data-label="Logger finishes the burst" /> Check: on average records come every 40 ms and leave every 60 ms, so a queue is only a cure for bursts. A line that runs at one packet every 40 ms for good needs a faster logger, not a longer queue. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A dry-run guard for a pump
+
+A small pump fills a tank from a well, and a flow sensor in the pipe gives pulses. If the well runs dry the pump keeps running with no water and overheats. The guard task waits for each flow pulse with a timeout of 1 s and switches the pump off when none comes.
+
+```text title="Exercise 4: flow pulses"
+ flow  ┐ ┌──┐ ┌──┐ ┌──────────────
+       └─┘  └─┘  └─┘   no pulse
+       ◄─ T ─►         ◄─ 1 s ─► off
+```
+
+**Given:**
+- Flow sensor: $f = 7.5 \times Q$, with $f$ in Hz and $Q$ in litres per minute
+- Normal flow 2 L/min; timeout 1 s
+
+**Find:** the time between pulses at normal flow, the flow below which the guard switches the pump off, and the guard task.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Normal pulses.** $f = 7.5 \times 2 = 15$ Hz, so a pulse every $1 / 15$ s = 66.7 ms. ✅
+
+2. **Trip flow.** The guard trips when the gap is longer than 1 s, that is when $f < 1$ Hz: $Q < 1 / 7.5 = 0.133$ L/min, 7 percent of the normal flow. A dry pump is detected within 1 s. ✅
+
+3. **The task.** `with_timeout` returns a `Result`, and the compiler makes you write what happens on `Err`:
+
+   ```rust
+   use embassy_rp::gpio::{Input, Output};
+   use embassy_time::{with_timeout, Duration};
+
+   #[embassy_executor::task]
+   async fn dry_run_guard(mut flow: Input<'static>, mut pump: Output<'static>) {
+       loop {
+           match with_timeout(Duration::from_secs(1), flow.wait_for_rising_edge()).await {
+               Ok(()) => {}           // water is moving
+               Err(_) => {
+                   pump.set_low();    // no pulse for 1 s: stop the pump
+                   defmt::warn!("dry run: pump stopped");
+                   RESTART.wait().await; // an operator restarts it
+                   pump.set_high();
+               }
+           }
+       }
+   }
+   ```
+
+   `RESTART` is a `Signal` from a button task. After a restart the pipe needs time to fill; give the first pulse a longer timeout. ✅
+
+4. **Answer and check.** <span data-check="66.7" data-unit="ms" data-label="Time between pulses at 2 L/min" /> <span data-check="0.133" data-unit="L/min" data-label="Flow below which the pump stops" /> While the guard waits, it uses no processor time; the other tasks run, and the wait costs one small state machine in RAM. ✅
+
+</Steps>
+
+</details>
 
 ## Summary
 
