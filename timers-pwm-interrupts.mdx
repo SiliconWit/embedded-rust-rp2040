@@ -786,6 +786,217 @@ The same timer measures signals. The time between two pulses of an A3144 Hall se
 **Power management:** The SG90 draws a high current while it moves. On a battery, switch the servo supply off with a MOSFET on a GPIO pin when the servo is at rest.
 </Card>
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's rules: $f_{pwm} = f_{sys} / (\text{divider} \times (\text{top} + 1))$ with $f_{sys}$ = 125 MHz and a 16-bit counter; pin GPn is slice $\lfloor n/2 \rfloor$ (from 0 again at GP16), even pins channel A; the timer counts microseconds and an alarm fires once, so the handler sets the next one. The release profile has `overflow-checks = false`. Hexadecimal answers can be typed in hex or in decimal.
+
+### Exercise 1: A dosing pump motor at 20 kHz
+
+A chlorine dosing pump on a water tank is driven by a small brushed DC motor through a MOSFET. At low PWM frequencies the motor whines, so the driver needs 20 kHz, above hearing. The motor runs at 60 percent duty. The servo of the lesson keeps GP0 (slice 0), and the free pin near the MOSFET is GP2.
+
+```text title="Exercise 1: counter and output"
+ top ─ ─ /│ ─ ─ ─ /│
+        / │      / │
+ level ─/─│─ ─ ─ /─│
+       /  │     /  │
+ out ─┘   └────┘   └──
+```
+
+**Given:**
+- $f_{sys}$ = 125 MHz; PWM 20 kHz; duty 60 percent
+- Divider from 1 to almost 256; top at most 65,535
+- The motor on GP2
+
+**Find:** the divider, the top value, the compare value for 60 percent, the duty resolution in bits, and the slice of GP2.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Counts in one period.** $125{,}000{,}000 / 20{,}000 = 6{,}250$ counts. That fits in 16 bits with a divider of 1, so top = 6,249 (`0x1869`). ✅
+
+2. **Compare value.** $0.60 \times 6{,}250 = 3{,}750$: the pin is high for 30 µs of each 50 µs period. ✅
+
+3. **Resolution.** $\log_2 6{,}250 = 12.6$ bits. A divider above 1 would only cost resolution, so keep it at 1. ✅
+
+4. **The slice.** GP2 is slice $\lfloor 2/2 \rfloor = 1$, channel A. Slice 0 keeps its 50 Hz for the servo, slice 1 gets its own 20 kHz. ✅
+
+5. **The code.** Each slice has its own type, so the motor code cannot change the servo's slice by mistake:
+
+   ```rust
+   let pwm_slices = hal::pwm::Slices::new(pac.PWM, &mut pac.RESETS);
+   let mut pwm1 = pwm_slices.pwm1;
+   pwm1.set_div_int(1);
+   pwm1.set_div_frac(0);
+   pwm1.set_top(6249);
+   pwm1.enable();
+
+   let motor = &mut pwm1.channel_a;
+   motor.output_to(pins.gpio2);
+   motor.set_duty_cycle(3750).unwrap(); // 60 %
+   ```
+
+   `set_duty_cycle_percent(60)` gives the same 3,750, because `max_duty_cycle()` returns top + 1. ✅
+
+6. **Answer and check.** <span data-check="1" data-tol="0" data-label="Divider" /> <span data-check="6249" data-tol="0.5" data-label="Top (hex is fine)" /> <span data-check="3750" data-tol="0" data-label="Compare value for 60 percent" /> <span data-check="12.6" data-unit="bits" data-tol="0.05" data-label="Resolution" /> <span data-check="1" data-tol="0" data-label="Slice of GP2" /> Check: $125 \text{ MHz} / (1 \times 6{,}250) = 20{,}000$ Hz. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: A louvre that slams shut
+
+A greenhouse vent louvre is set by a servo from a knob on the panel, with the lesson's pulse range (500 to 2,500 µs, one count per µs). To get a smoother louvre, a colleague maps the ADC reading straight to the compare value and writes `500 + adc * 2000 / 4095` with `adc: u16`. On the bench the debug build stops with a panic as soon as the knob is turned a little. The release build runs, but the louvre jumps almost shut when the knob is near the middle.
+
+**Given:**
+- `adc` is a `u16` from 0 to 4,095; in `adc * 2000` both sides are `u16`, largest value 65,535
+- Debug: `overflow-checks = true`; release: `overflow-checks = false` (the product wraps modulo 65,536)
+- A knob reading of 3,000
+
+**Find:** the smallest reading that overflows, the compare value the release build sets for 3,000, and the compare value the mapping should give.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Where it overflows.** $65{,}535 / 2{,}000 = 32.8$, so any reading of 33 or more overflows: $33 \times 2{,}000 = 66{,}000$. The knob only has to leave its end stop. ✅
+
+2. **Debug build.** With overflow checks on, Rust stops with "attempt to multiply with overflow" at the first reading of 33: a stop at the bench, where it costs nothing. ✅
+
+3. **Release build at 3,000.** $3{,}000 \times 2{,}000 = 6{,}000{,}000$, and $6{,}000{,}000 \bmod 65{,}536 = 36{,}224$. Then $36{,}224 / 4{,}095 = 8$ and the compare value is $500 + 8 = 508$: the louvre goes to about 1 degree, almost shut. ✅
+
+4. **The right value.** In 32 bits: $500 + 3{,}000 \times 2{,}000 / 4{,}095 = 500 + 1{,}465 = 1{,}965$, about 132 degrees. ✅
+
+5. **The fix.** Widen before you multiply, and limit the input:
+
+   ```rust
+   fn adc_to_duty(adc: u16) -> u16 {
+       let adc = u32::from(adc.min(4095));
+       500 + (adc * 2000 / 4095) as u16 // at most 2,500: fits in u16
+   }
+   ```
+
+   Where a wrong number can move a machine, also consider `overflow-checks = true` in the release profile: a panic handler that stops the outputs is safer than a quiet wrong position. ✅
+
+6. **Answer and check.** <span data-check="33" data-tol="0" data-label="Smallest reading that overflows" /> <span data-check="508" data-tol="0" data-label="Compare value from the release build" /> <span data-check="1965" data-tol="1" data-label="Correct compare value" /> Check: the direct mapping gives 2,001 positions (500 to 2,500), against 181 with the lesson's whole degrees, which was the reason for the change. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: Step pulses that run slow
+
+A peristaltic dosing pump is driven by a stepper motor. The firmware makes the STEP pulses with a timer alarm, as the lesson makes the buzzer tone: each interrupt toggles the pin and sets the next alarm at `timerawl + half_period`. The pump should make 1,000 steps a second, but its output is low. A scope shows 3 µs from the moment the alarm fires to the moment the handler reads `timerawl`.
+
+```text title="Exercise 3: alarms set from now"
+ alarm   ▲       ▲       ▲
+ read     ▲3µs    ▲       ▲
+ step   ──┐       ┌───────┐
+          └───────┘       └──
+          ◄─503 µs►
+```
+
+**Given:**
+- Target 1,000 steps a second: half period 500 µs, two alarms a step
+- Handler delay from alarm to the read of `timerawl`: 3 µs, every time
+- The timer counts in whole microseconds
+
+**Find:** the real step period, the step rate, and the steps lost in one hour.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Step period.** Each alarm is set 500 µs after a time that is already 3 µs late, so each half period is 503 µs and a step takes $2 \times 503 = 1{,}006$ µs. ✅
+
+2. **Step rate.** $1{,}000{,}000 / 1{,}006 = 994.0$ steps a second, 0.60 percent slow. ✅
+
+3. **One hour.** $3{,}600 \times 994.04 = 3{,}578{,}529$ steps instead of 3,600,000: 21,471 steps lost, and the pump doses 0.6 percent too little all day. ✅
+
+4. **The fix.** Set each alarm from the previous alarm time, not from the time the handler happens to run. The delay then moves each edge by 3 µs but does not add up:
+
+   ```rust
+   use core::sync::atomic::{AtomicU32, Ordering};
+
+   static NEXT_ALARM: AtomicU32 = AtomicU32::new(0); // load and store work on the M0+
+
+   // in TIMER_IRQ_0, after clearing the interrupt:
+   let next = NEXT_ALARM.load(Ordering::Relaxed).wrapping_add(half_period);
+   NEXT_ALARM.store(next, Ordering::Relaxed);
+   timer.alarm0().write(|w| unsafe { w.bits(next) });
+   ```
+
+   One check remains: if the handler is ever later than one half period, `next` is already in the past, and the alarm would fire only after the counter has gone round (71.6 minutes). Compare `next` with `timerawl` and step at once when it has passed. ✅
+
+5. **Answer and check.** <span data-check="1006" data-unit="µs" data-tol="0.5" data-label="Real step period" /> <span data-check="994.0" data-unit="steps/s" data-tol="0.1" data-label="Step rate" /> <span data-check="21471" data-unit="steps" data-tol="1" data-label="Steps lost in one hour" /> Check: with alarms set from the previous alarm, 3,600 s of 1,000 µs steps give exactly 3,600,000 steps. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: Shaft speed from a Hall sensor
+
+A fan shaft carries two magnets, and an A3144 Hall sensor gives one falling edge for each magnet that passes. A GPIO interrupt stores the time between edges, and the main loop turns it into RPM for a monitor that warns when a belt slips. The handler also counts edges with `PULSES.fetch_add(1, Ordering::Relaxed)`, and the program does not compile.
+
+```text title="Exercise 4: Hall sensor pulses"
+ Hall ──┐ ┌──────────┐ ┌──────
+        └─┘          └─┘
+        ◄── 12,500 µs ─►
+```
+
+**Given:**
+- 2 magnets on the shaft; time between edges 12,500 µs
+- The timer counts in whole microseconds
+- The target is `thumbv6m-none-eabi` (Cortex-M0+)
+
+**Find:** the shaft speed, the change in RPM for a change of one count in the measured time, and why `fetch_add` does not compile.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Speed.** One turn is two edges: $2 \times 12{,}500 = 25{,}000$ µs a turn, so $60 / 0.025 = 2{,}400$ RPM. ✅
+
+2. **Resolution.** At 12,501 µs the speed is $60{,}000{,}000 / 25{,}002 = 2{,}399.81$ RPM: one count is 0.19 RPM, far finer than a slipping belt needs. ✅
+
+3. **Why `fetch_add` fails.** The Cortex-M0+ has no instruction that reads, adds and writes in one step. On this target Rust's `AtomicU32` has `load` and `store` only, and E0599 says there is no `fetch_add`. In C, `count++` on a `volatile` compiles to three instructions, and an interrupt between them loses a count with no warning. ✅
+
+4. **The fix.** Store and load are enough for the period. For the counter, use `portable-atomic` with its `critical-section` feature, which does the add with interrupts off for a few cycles:
+
+   ```rust
+   use core::sync::atomic::{AtomicU32, Ordering};
+   use portable_atomic::AtomicU32 as CountU32;
+
+   static PERIOD_US: AtomicU32 = AtomicU32::new(0);
+   static LAST_EDGE: AtomicU32 = AtomicU32::new(0);
+   static PULSES: CountU32 = CountU32::new(0);
+
+   // in the GPIO interrupt handler:
+   let now = timer.get_counter_low(); // the hal Timer is Copy
+   let last = LAST_EDGE.load(Ordering::Relaxed);
+   PERIOD_US.store(now.wrapping_sub(last), Ordering::Relaxed);
+   LAST_EDGE.store(now, Ordering::Relaxed);
+   PULSES.fetch_add(1, Ordering::Relaxed);
+
+   // in the main loop:
+   let p = PERIOD_US.load(Ordering::Relaxed);
+   let rpm = if p > 0 { 60_000_000 / (2 * p) } else { 0 };
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="2400" data-unit="RPM" data-tol="0.5" data-label="Shaft speed" /> <span data-check="0.19" data-unit="RPM" data-tol="0.01" data-label="RPM change for one count" /> Check: $60{,}000{,}000 / (2 \times 12{,}500) = 2{,}400$ in whole numbers, so the integer code needs no floating point. If the shaft stops, no edges come and `PERIOD_US` keeps its last value: also store the time of the last edge and report 0 RPM when it is older than, say, one second. ✅
+
+</Steps>
+
+</details>
+
 ## What You Have Learned
 
 <InArticleAd />
