@@ -1572,7 +1572,7 @@ A machine monitor has the same shape as this hub: temperature, vibration, curren
 
 **Published is not received:** The MQTT task publishes at QoS 0, so a reading that leaves the board may never reach a subscriber. The SD card file is the record on the device. If the remote record must be complete, send the missing lines from the file after the connection returns.
 
-**Watchdog timer:** For a device that runs alone, add a watchdog timer that resets the board if no sensor reading succeeds for 60 seconds. `embassy_rp::watchdog::Watchdog` does this. Feed it from the sensor task after each good read.
+**Watchdog timer:** For a device that runs alone, add a watchdog timer that resets the board if no sensor reading succeeds for 60 seconds. The timeout of `embassy_rp::watchdog::Watchdog` is at most about 8.4 seconds, so give it a few seconds and feed it every second from a small task that stops feeding once the last good read is 60 seconds old.
 
 **Power consumption:** The Pico W draws about 45 mA idle and up to 300 mA while the radio sends. The OLED adds about 20 mA, and the SD card draws 50 to 100 mA during a write. The peak is near 420 mA, so use a USB supply rated for 1 A or more. On a battery, switch the display off between updates and keep the Wi-Fi power saving mode.
 
@@ -1581,6 +1581,186 @@ A machine monitor has the same shape as this hub: temperature, vibration, curren
 **Flash wear:** The microSD card has a limited write endurance (typically 100,000 erase cycles per block). Writing every second produces 86,400 writes per day. At this rate, a typical microSD card will last several years, but for decade-long deployments, consider reducing the write frequency or using wear-leveling-aware storage.
 
 **Over-the-air updates:** For deployed devices, implement OTA firmware updates. The RP2040 has 2 MB of flash, which is enough to store two firmware images (A/B partitioning). On each boot, check a flag to determine which partition to run. An MQTT command can trigger a firmware download over TCP, written to the inactive partition, with the flag flipped on successful verification.
+
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this project's numbers: the sensor task reads every 100 ms, the display every 500 ms (its `flush()` holds the processor about 23 ms), the SD card every 1 s, MQTT every 2 s; a `Watch` holds only the newest reading; the Pico W draws about 45 mA idle and 300 mA while the radio sends.
+
+### Exercise 1: Late readings behind the display
+
+The hub is moved to a cold store, where a door alarm uses the 100 ms readings and treats a gap of more than 130 ms between two readings as a sensor fault. Now and then it reports a fault on a sensor that works. A scope on a spare pin, set high while the sensor task runs, shows that some readings come up to 32 ms late. An SD card write holds the processor about 9 ms.
+
+```text title="Exercise 1: around t = 1,000 ms"
+ sensor   █ . . . . . . . . . █
+ display    ███████████
+ SD card               ████
+         1000     1010     1020     1030 ms
+```
+
+**Given:**
+- Sensor reading due every 100 ms
+- Display draw: 23 ms with no `.await`, every 500 ms; SD write: 9 ms with no `.await`, every 1,000 ms
+- At 1,000 ms all three are ready at once, and the executor may run the sensor task last
+
+**Find:** the worst lateness of a sensor reading, that lateness as a share of the reading period, and two ways to remove it.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Worst case.** At 1,000 ms the display and SD tasks may run first: $23 + 9 = 32$ ms before the sensor task gets the processor. ✅
+
+2. **Share of the period.** $32 / 100 = 32$ percent. At 500 ms only the display is due: 23 ms. ✅
+
+3. **Why the compiler does not help.** The ownership rules stop two tasks from using one bus; they say nothing about how long a task keeps the processor between two `.await`s. ✅
+
+4. **Two remedies.** Run the sensor task on an `InterruptExecutor` of `embassy-executor`, which takes the processor from the tasks of the main executor when its task is ready, as an RTOS with priorities would. Or shorten the long runs: redraw only the rows that change, and write the SD card in smaller pieces with an `.await` between them. ✅
+
+5. **Answer and check.** <span data-check="32" data-unit="ms" data-tol="0.5" data-label="Worst lateness of a reading" /> <span data-check="32" data-unit="%" data-tol="0.5" data-label="Share of the reading period" /> Check: a reading 32 ms late leaves a gap of 132 ms after the one before it, just over the 130 ms fault limit: the false alarms come from the display and the SD card, not from the sensor. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Watch or Channel for the readings
+
+A colleague replaces the `Watch` with a `Channel<CriticalSectionRawMutex, SensorData, 8>` so that "no reading is lost", and lets only the MQTT task receive from it. After a few seconds the published readings are old, and the display no longer changes.
+
+```text title="Exercise 2: queue against whiteboard"
+ sensor ─► [8 8 8 8 8 8 8 8] ─► MQTT
+ 10/s       full: send waits     0.5/s
+```
+
+**Given:**
+- Sensor: 10 readings a second, `send(...).await`
+- MQTT: takes one reading every 2 s
+- Channel with 8 places, empty at the start
+
+**Find:** the time until the channel is full, the age of a published reading once it is full, and the age with the `Watch`.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Filling.** The queue grows by $10 - 0.5 = 9.5$ readings a second: full after $8 / 9.5 = 0.84$ s. ✅
+
+2. **Once full.** The sensor task waits in `send` until MQTT takes one, so it sends one reading every 2 s. A new reading stands behind 8 older ones and leaves after $8 \times 2 = 16$ s. The display and SD tasks also stop seeing new values, because the sensor task is stuck in `send`. ✅
+
+3. **With the `Watch`.** The newest value replaces the old one and the sender never waits: a published reading is at most 100 ms old. ✅
+
+4. **The right tool.** A channel is for messages that must each be handled, such as button presses or commands. A measurement is a state: only the newest counts. The design of the project keeps the `Watch`:
+
+   ```rust
+   static SENSOR_DATA: Watch<CriticalSectionRawMutex, SensorData, 3> = Watch::new();
+   // sensor task: never waits
+   sender.send(data);
+   // MQTT task: the newest value when it is ready
+   let data = receiver.get().await;
+   ```
+
+   If no reading may be lost (for an audit), the SD card log is the record. ✅
+
+5. **Answer and check.** <span data-check="0.84" data-unit="s" data-label="Time until the channel is full" /> <span data-check="16" data-unit="s" data-tol="0.5" data-label="Age of a published reading" /> <span data-check="0.1" data-unit="s" data-tol="0.01" data-label="Age with the Watch" /> Check: in 16 s the sensor would have taken 160 readings; the channel published 8 of them, all old. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A battery for the hub
+
+The hub must run through a 24-hour mains failure from a power bank that gives 2,600 mAh at the hub's supply. The owner wants to know the run time as built, and with the display off and one publish a minute.
+
+**Given:**
+- Pico W idle with Wi-Fi joined: 45 mA; the radio adds 255 mA (to 300 mA) for 40 ms per publish
+- OLED: 20 mA all the time; SD card: 80 mA for 12 ms per write, one write a second
+- As built: a publish every 2 s; low power: display off, a publish every 60 s
+
+**Find:** the average current as built, the run time as built, and the average current in low power.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Radio as built.** $255 \times 0.040 / 2 = 5.1$ mA on average. ✅
+
+2. **SD card.** $80 \times 0.012 / 1 = 0.96$ mA. ✅
+
+3. **Total as built.** $45 + 5.1 + 20 + 0.96 = 71.1$ mA, and $2{,}600 / 71.1 = 36.6$ hours: more than the 24 hours asked. ✅
+
+4. **Low power.** Radio $255 \times 0.040 / 60 = 0.17$ mA; total $45 + 0.17 + 0.96 = 46.1$ mA, 56 hours. The 45 mA of the idle Pico W with Wi-Fi joined is now almost all of it; the Wi-Fi power saving mode is the next step, not fewer publishes. ✅
+
+5. **Answer and check.** <span data-check="71.1" data-unit="mA" data-label="Average current as built" /> <span data-check="36.6" data-unit="h" data-label="Run time as built" /> <span data-check="46.1" data-unit="mA" data-label="Average current in low power" /> Check: the power bank must also give the 420 mA peak when the radio, the display and the SD card are on together. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A 60-second watchdog on a chip that stops at 8.4 s
+
+The hub must restart itself if no sensor reading succeeds for 60 s. The first version calls `watchdog.start(Duration::from_secs(60))` and feeds the watchdog after each good read. It panics at startup. The RP2040 watchdog counts a 24-bit value down, and on this chip it counts two steps every microsecond.
+
+```text title="Exercise 4: feeding and reset"
+ good read  ▲▲▲▲▲▲.................
+ feed       ▲▲▲▲▲▲▲▲▲▲▲▲...........
+ age        0 ─────────── 60 s ── 65 s
+                          stop     reset
+```
+
+**Given:**
+- Watchdog counter: 24 bits, largest value `0xFFFFFF`, two counts per µs
+- `embassy_rp::watchdog::Watchdog::start()` panics above that limit
+- Design: watchdog period 5 s; a supervisor task checks every 1 s and feeds only while the last good read is less than 60 s old
+
+**Find:** the longest watchdog period, the time from the last good read to the reset with the design, and the supervisor task.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Longest period.** $16{,}777{,}215 / 2 = 8{,}388{,}607$ µs = 8.39 s. `start()` with 60 s panics with "Period cannot exceed 8388607 microseconds": a stop at the desk on the first run. ✅
+
+2. **Time to reset.** The last feed comes just before the age reaches 60 s, and the watchdog fires 5 s later: about $60 + 5 = 65$ s. ✅
+
+3. **The supervisor.** The time of the last good read is a `u32` of seconds, written by the sensor task and read here. Load and store are enough, and they work on the M0+:
+
+   ```rust
+   use core::sync::atomic::{AtomicU32, Ordering};
+   use embassy_rp::watchdog::Watchdog;
+   use embassy_time::{Duration, Instant, Timer};
+
+   static LAST_GOOD_S: AtomicU32 = AtomicU32::new(0);
+
+   // in the sensor task, after each good read:
+   // LAST_GOOD_S.store(Instant::now().as_secs() as u32, Ordering::Relaxed);
+
+   #[embassy_executor::task]
+   async fn supervisor(mut wd: Watchdog) {
+       wd.start(Duration::from_secs(5));
+       loop {
+           let now = Instant::now().as_secs() as u32;
+           let age = now.saturating_sub(LAST_GOOD_S.load(Ordering::Relaxed));
+           if age < 60 {
+               wd.feed();
+           } // else: no feed, and the board restarts within 5 s
+           Timer::after_secs(1).await;
+       }
+   }
+   ```
+
+   The watchdog also catches a hang: if any task stops awaiting, the supervisor stops running and the board restarts after 5 s. ✅
+
+4. **Answer and check.** <span data-check="8.39" data-unit="s" data-tol="0.01" data-label="Longest watchdog period" /> <span data-check="65" data-unit="s" data-tol="1" data-label="Time from last good read to reset" /> Check: a `u32` of seconds lasts 136 years, so this subtraction never wraps in the life of the hub. ✅
+
+</Steps>
+
+</details>
 
 ## Course Summary and Next Steps
 
