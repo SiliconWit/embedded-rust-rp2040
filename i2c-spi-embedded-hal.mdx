@@ -1139,6 +1139,179 @@ match bme.measure(&mut Delay) {
 8. If the OLED stays dark, run the bus scan and check that 0x3C answers.
 </Steps>
 
+## Exercises
+
+<InArticleAd />
+
+
+The exercises use this lesson's facts: an I2C byte takes 9 clock periods (8 bits and an acknowledge), the 7-bit address goes on the bus shifted left with the read bit at the end, and a driver written for the `embedded-hal` `I2c` trait returns a `Result` for every transfer. Hexadecimal answers can be typed in hex or in decimal.
+
+### Exercise 1: One BME280 reading on the bus
+
+A cold room logger reads its BME280 with one burst: it writes the register number `0xF7` and reads the 8 data bytes `0xF7` to `0xFE` (pressure, temperature, humidity) in one `write_read`. Before choosing how often to read, the designer wants to know how long one reading holds the bus at 400 kHz.
+
+```text title="Exercise 1: one write_read"
+ S │0x76 W│A│ F7 │A│Sr│0x76 R│A│8 bytes│P
+```
+
+**Given:**
+- BME280 address `0x76`; bus clock 400 kHz
+- One `write_read(0x76, &[0xF7], &mut buf)` with `buf: [u8; 8]`
+- Each byte: 8 data bits and 1 acknowledge bit; ignore the short start and stop conditions
+
+**Find:** the first byte on the bus, the number of clock periods for the reading, and its time at 400 kHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Address byte.** The 7-bit address shifted left by one, with 0 for a write: `0x76` times 2 is `0xEC`. The read part repeats it with 1 at the end: `0xED`. ✅
+
+2. **Bytes on the bus.** Address for the write, the register number, address for the read, and 8 data bytes: $1 + 1 + 1 + 8 = 11$ bytes. ✅
+
+3. **Clock periods.** $11 \times 9 = 99$. ✅
+
+4. **Time.** $99 / 400{,}000$ s = 247.5 µs, about 0.25 ms. At 100 kHz the same reading takes 0.99 ms. Ten readings a second use 0.25 percent of the bus at 400 kHz. ✅
+
+5. **The code.** The driver does this for you; written by hand it is one call, and the `?` passes a bus error up:
+
+   ```rust
+   fn read_raw<I: embedded_hal::i2c::I2c>(i2c: &mut I) -> Result<[u8; 8], I::Error> {
+       let mut buf = [0u8; 8];
+       i2c.write_read(0x76, &[0xF7], &mut buf)?;
+       Ok(buf)
+   }
+   ```
+   ✅
+
+6. **Answer and check.** <span data-check="236" data-tol="0.5" data-label="First byte on the bus (hex is fine)" /> <span data-check="99" data-tol="0" data-label="Clock periods" /> <span data-check="247.5" data-unit="µs" data-label="Time of one reading at 400 kHz" /> Check: `buf` has 8 places, so the slice the driver reads into cannot be longer than the bytes you asked for. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 2: Pull-ups on a long sensor cable
+
+A greenhouse node reads three sensor modules on one I2C bus through a 1 m cable. Each module carries its own 10 kΩ pull-up resistors on SDA and SCL, so three are in parallel on each line. At 400 kHz, readings fail now and then. A scope shows that the bus capacitance (cable and inputs) is about 200 pF.
+
+```text title="Exercise 2: one bus line"
+ 3.3 V ─┬──────┬──────┬────
+       [10k]  [10k]  [10k]
+        │      │      │
+ SDA ───┴──────┴──────┴──┬──
+                      200 pF
+                         │
+ GND ────────────────────┴──
+```
+
+**Given:**
+- Three 10 kΩ pull-ups in parallel; bus capacitance 200 pF
+- Rise time from 30 to 70 percent: $t_r = 0.8473\, R C$
+- I2C limits: 1,000 ns at 100 kHz, 300 ns at 400 kHz; a pin may sink at most 3 mA at 0.4 V
+
+**Find:** the pull-up the bus sees, the rise time, and the largest pull-up that meets 400 kHz.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Parallel pull-ups.** $10 / 3 = 3.33$ kΩ. ✅
+
+2. **Rise time.** $0.8473 \times 3{,}333 \times 200 \times 10^{-12} = 565$ ns. That is too slow for 400 kHz (300 ns) and well inside the 1,000 ns of 100 kHz, which is why the lesson's advice to drop to 100 kHz works. ✅
+
+3. **Pull-up for 400 kHz.** $R \le 300 \times 10^{-9} / (0.8473 \times 200 \times 10^{-12}) = 1.77$ kΩ. The low limit comes from the 3 mA: $R \ge (3.3 - 0.4) / 0.003 = 967$ Ω. Remove the pull-ups from two modules and fit 1.5 kΩ on the third: 254 ns and 1.9 mA. ✅
+
+4. **What the code sees.** A slow edge makes a byte arrive wrong or not be acknowledged. The driver returns `Err`, never a made-up number; count the errors, so a failing cable shows in the log before it fails for good:
+
+   ```rust
+   match bme.measure(&mut Delay) {
+       Ok(m) => { bus_errors = 0; log(m); }
+       Err(_) => { bus_errors += 1; } // report when it keeps rising
+   }
+   ```
+   ✅
+
+5. **Answer and check.** <span data-check="3.33" data-unit="kΩ" data-label="Pull-up the bus sees" /> <span data-check="565" data-unit="ns" data-label="Rise time" /> <span data-check="1.77" data-unit="kΩ" data-label="Largest pull-up for 400 kHz" /> Check: with 1.5 kΩ, $0.8473 \times 1{,}500 \times 200 \text{ pF} = 254$ ns, below 300 ns. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 3: A freezer probe below zero
+
+A vaccine freezer is watched by a TMP117 temperature sensor at address `0x48`. Register `0x00` holds the temperature as a 16-bit two's complement number, most significant byte first, 0.0078125 °C per count. An older C driver builds the number as `uint16_t raw = (b[0] << 8) | b[1];` and multiplies by 0.0078125.
+
+**Given:**
+- Bytes read from register `0x00`: `0xFE`, `0x70`
+- 0.0078125 °C per count
+
+**Find:** the freezer temperature, the temperature the C driver reports, and a Rust function for any `I2c` bus.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Signed value.** `0xFE70` as a 16-bit two's complement number is $65{,}136 - 65{,}536 = -400$. ✅
+
+2. **Temperature.** $-400 \times 0.0078125 = -3.125$ °C. ✅
+
+3. **The C driver.** As `uint16_t` the same bits are 65,136, and $65{,}136 \times 0.0078125 = 508.875$ °C. Every temperature below zero comes out above 256 °C. If the alarm only checks "above +8 °C", it sounds on a freezer that works, and staff learn to ignore it. ✅
+
+4. **The Rust function.** `i16::from_be_bytes` takes the bytes in bus order and gives the signed value; the type says what the bits mean:
+
+   ```rust
+   use embedded_hal::i2c::I2c;
+
+   const TMP117: u8 = 0x48;
+
+   fn read_temp_c<I: I2c>(i2c: &mut I) -> Result<f32, I::Error> {
+       let mut b = [0u8; 2];
+       i2c.write_read(TMP117, &[0x00], &mut b)?;
+       Ok(i16::from_be_bytes(b) as f32 * 0.0078125)
+   }
+   ```
+
+   The same function runs on any chip whose HAL has the `I2c` trait. ✅
+
+5. **Answer and check.** <span data-check="-3.125" data-unit="°C" data-tol="0.001" data-label="Freezer temperature" /> <span data-check="508.875" data-unit="°C" data-tol="0.001" data-label="Temperature from the C driver" /> Check: the bytes `0x0C`, `0x80` give 3,200 counts, 25.0 °C, in both versions; only negative values tell them apart, so test the driver below zero. ✅
+
+</Steps>
+
+</details>
+
+### Exercise 4: A display that delays the fan
+
+A cabinet controller runs a fan speed loop every 10 ms and shows the temperature on the lesson's 128 by 64 SSD1306. Both run in one task with blocking I2C, so while `flush()` sends the display buffer, the fan loop waits. The designer compares three ways of drawing.
+
+**Given:**
+- Display buffer 1,024 bytes; I2C bytes take 9 clock periods, SPI bytes 8
+- Options: full flush on I2C at 400 kHz; only the 2 rows of 8 pixels (2 pages, 256 bytes) that hold the number, on I2C at 400 kHz; full flush on an SPI display at 8 MHz
+- Fan loop period 10 ms
+
+**Find:** the time of each option, and which ones keep the fan loop on time.
+
+<details>
+<summary>**Solution**</summary>
+
+<Steps>
+
+1. **Full flush on I2C.** $1{,}024 \times 9 / 400{,}000$ s = 23.0 ms: the fan loop misses two periods. ✅
+
+2. **Two pages on I2C.** $256 \times 9 / 400{,}000$ s = 5.76 ms: inside 10 ms, if the loop's own work is short. ✅
+
+3. **Full flush on SPI.** $1{,}024 \times 8 / 8{,}000{,}000$ s = 1.02 ms. ✅
+
+4. **Choice.** The two-page update or the SPI display keeps the loop on time. Better still, give the display its own task with async I2C, so the fan task runs during the transfer; the `embedded-hal` traits make that a change of the bus type, not of the drawing code. ✅
+
+5. **Answer and check.** <span data-check="23.0" data-unit="ms" data-label="Full flush on I2C" /> <span data-check="5.76" data-unit="ms" data-label="Two pages on I2C" /> <span data-check="1.02" data-unit="ms" data-label="Full flush on SPI" /> Check: the first value is the 23 ms the lesson gives for one `flush()`. ✅
+
+</Steps>
+
+</details>
+
 ## Summary
 
 <InArticleAd />
