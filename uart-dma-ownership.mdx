@@ -1577,7 +1577,7 @@ A tracker for farm machines needs 5 positions a second, so the module is set to 
 
 4. **What happens if it is too small.** When the ring is full, the driver stops taking bytes, the 32-byte FIFO fills, and `read` returns an overrun error. The program learns that data was lost; it does not read a mix of old and new bytes. ✅
 
-5. **Answer and check.** <span data-check="2600" data-unit="bytes/s" data-tol="0.5" data-label="Bytes per second from the module" /> <span data-check="2880" data-unit="bytes" data-tol="0.5" data-label="Bytes in one stall" /> <span data-check="4096" data-unit="bytes" data-tol="0" data-label="Ring size" /> Check: 4 KB is 1.6 percent of the RP2040's 256 KB, a small price for a stall of 250 ms. ✅
+5. **Answer and check.** <span data-check="2600" data-unit="bytes/s" data-tol="0.5" data-label="Bytes per second from the module" /> <span data-check="2880" data-unit="bytes" data-tol="0.5" data-label="Bytes in one stall" /> <span data-check="4096" data-unit="bytes" data-tol="0" data-label="Ring size" /> Check: 4 KB is 1.5 percent of the RP2040's 264 KB, a small price for a stall of 250 ms. ✅
 
 </Steps>
 

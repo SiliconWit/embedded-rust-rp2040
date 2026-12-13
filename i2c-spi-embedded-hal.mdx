@@ -1239,15 +1239,15 @@ A greenhouse node reads three sensor modules on one I2C bus through a 1 m cable.
 
 </details>
 
-### Exercise 3: A freezer probe below zero
+### Exercise 3: A cold store probe below zero
 
-A vaccine freezer is watched by a TMP117 temperature sensor at address `0x48`. Register `0x00` holds the temperature as a 16-bit two's complement number, most significant byte first, 0.0078125 °C per count. An older C driver builds the number as `uint16_t raw = (b[0] << 8) | b[1];` and multiplies by 0.0078125.
+A fish cold store, held a little below zero, is watched by a TMP117 temperature sensor at address `0x48`. Register `0x00` holds the temperature as a 16-bit two's complement number, most significant byte first, 0.0078125 °C per count. An older C driver builds the number as `uint16_t raw = (b[0] << 8) | b[1];` and multiplies by 0.0078125.
 
 **Given:**
 - Bytes read from register `0x00`: `0xFE`, `0x70`
 - 0.0078125 °C per count
 
-**Find:** the freezer temperature, the temperature the C driver reports, and a Rust function for any `I2c` bus.
+**Find:** the cold store temperature, the temperature the C driver reports, and a Rust function for any `I2c` bus.
 
 <details>
 <summary>**Solution**</summary>
@@ -1258,7 +1258,7 @@ A vaccine freezer is watched by a TMP117 temperature sensor at address `0x48`. R
 
 2. **Temperature.** $-400 \times 0.0078125 = -3.125$ °C. ✅
 
-3. **The C driver.** As `uint16_t` the same bits are 65,136, and $65{,}136 \times 0.0078125 = 508.875$ °C. Every temperature below zero comes out above 256 °C. If the alarm only checks "above +8 °C", it sounds on a freezer that works, and staff learn to ignore it. ✅
+3. **The C driver.** As `uint16_t` the same bits are 65,136, and $65{,}136 \times 0.0078125 = 508.875$ °C. Every temperature below zero comes out above 256 °C. If the alarm only checks "above +2 °C", it sounds on a cold store that works, and staff learn to ignore it. ✅
 
 4. **The Rust function.** `i16::from_be_bytes` takes the bytes in bus order and gives the signed value; the type says what the bits mean:
 
