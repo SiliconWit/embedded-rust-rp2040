@@ -24,8 +24,11 @@ import { Card, CardGrid, Badge, Steps, LinkButton, FileTree } from '@astrojs/sta
 
 
 import EmbeddedRustRp2040Comments from '../../../../components/embedded-rust-rp2040/EmbeddedRustRp2040Comments.astro';
+import LessonAudio from '../../../../components/LessonAudio.astro';
 
 A first program in a new language on a new chip often costs a day before any LED lights: the compiler builds for the wrong processor, the linker does not know where the chip's memory is, and nothing reaches the board. This lesson removes that day. You install the Rust tools, create a project for the RP2040 (the microcontroller on the Raspberry Pi Pico), and load a program that blinks an LED and prints log lines. You also meet the first Rust rule that surprises a C programmer: a pin is a value, and only one part of the program can hold it. Every later project in the course uses the same files and commands. #EmbeddedRust #RP2040 #Toolchain
+
+<LessonAudio src="/media/lesson-audio/embedded-rust-rp2040/rust-toolchain-first-blink-fdff2ff6.mp3" minutes={4} />
 
 ## What We Are Building
 
